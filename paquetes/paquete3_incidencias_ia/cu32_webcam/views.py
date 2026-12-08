@@ -109,7 +109,7 @@ class PlateLookupView(WebcamView):
         serializer.is_valid(raise_exception=True)
         plate = serializer.validated_data["plate"]
         vehicle = DemoVehicle.objects.filter(
-            condominium_id=TenantContext.get_current_tenant_id(), plate=plate,
+            condominium_id=TenantContext.get_current_tenant_id(), plate=plate, is_active=True,
         ).values("plate", "description").first()
         return Response({"registered": vehicle is not None, "vehicle": vehicle})
 

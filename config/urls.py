@@ -51,6 +51,7 @@ urlpatterns = [
     path("api/v1/paquete5/", include("paquetes.paquete5_servicios_comunidad.urls")),
     path("api/v1/paquete6/", include("paquetes.paquete6_reportes_analitica.urls")),
     path("api/v1/paquete8/", include("paquetes.paquete8_seguridad_inteligente.urls")),
+    path("api/v1/paquete9/", include("paquetes.paquete9_convivencia_control_residencial.urls")),
     path("api/v1/notifications/", include("paquetes.paquete5_servicios_comunidad.cu28_comunicados_notificaciones.urls_notifications")),
     path("api/v1/cu31/", include("paquetes.paquete6_reportes_analitica.cu31_reportes.urls")),
     path("api/v1/paquete5/cu27/", include("paquetes.paquete5_servicios_comunidad.cu27_reservas_areas.urls")),

@@ -9,11 +9,36 @@ from .visual_models import VisualObservation, VisualQuota, VisualSession  # noqa
 
 
 class DemoVehicle(models.Model):
-    """Catálogo mínimo de CU32; una coincidencia no autoriza el ingreso."""
+    """Vehículos del condominio.
+
+    CU32 lo consulta por placa (una coincidencia no autoriza el ingreso) y CU41
+    lo amplía con el residente, la unidad autorizada y sus características.
+    """
+
+    class Type(models.TextChoices):
+        CAR = "CAR", "Automóvil"
+        SUV = "SUV", "Camioneta"
+        MOTORCYCLE = "MOTORCYCLE", "Motocicleta"
+        OTHER = "OTHER", "Otro"
 
     condominium = models.ForeignKey("condominiums.Condominium", on_delete=models.CASCADE)
     plate = models.CharField(max_length=20)
     description = models.CharField(max_length=120, blank=True)
+    # CU41 — vínculo con el residente y la unidad autorizada (nulos en el catálogo heredado de CU32).
+    resident = models.ForeignKey(
+        "condominiums.Resident", on_delete=models.PROTECT, null=True, blank=True, related_name="vehicles"
+    )
+    unit = models.ForeignKey(
+        "condominiums.Unit", on_delete=models.PROTECT, null=True, blank=True, related_name="vehicles"
+    )
+    vehicle_type = models.CharField(max_length=20, choices=Type.choices, default=Type.CAR)
+    brand = models.CharField(max_length=40, blank=True)
+    model = models.CharField(max_length=40, blank=True)
+    color = models.CharField(max_length=30, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+    deactivated_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [

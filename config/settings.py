@@ -45,6 +45,9 @@ INSTALLED_APPS = [
     "paquetes.paquete6_reportes_analitica.cu31_reportes.apps.Cu31ReportesConfig",
     "paquetes.paquete8_seguridad_inteligente.cu38_prueba_vida.apps.Cu38PruebaVidaConfig",
     "paquetes.paquete8_seguridad_inteligente.cu39_aforo_evacuacion.apps.Cu39AforoEvacuacionConfig",
+    "paquetes.paquete9_convivencia_control_residencial.cu41_vehiculos_estacionamiento.apps.Cu41VehiculosEstacionamientoConfig",
+    "paquetes.paquete9_convivencia_control_residencial.cu42_infracciones_descargos.apps.Cu42InfraccionesDescargosConfig",
+    "paquetes.paquete9_convivencia_control_residencial.cu43_mascotas.apps.Cu43MascotasConfig",
 ]
 
 MIDDLEWARE = [
