@@ -4,7 +4,8 @@ set -Eeuo pipefail
 umask 027
 
 ROOT=/opt/taji
-REPO=https://github.com/Gerstep360/Taji-Backend.git
+SCRIPT_REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO="${REPO:-$(git -C "$SCRIPT_REPO_DIR" remote get-url origin 2>/dev/null || printf '%s' "$SCRIPT_REPO_DIR")}"
 ENV_FILE=/etc/taji/backend.env
 LOCK_FILE=/var/lock/taji-deploy.lock
 

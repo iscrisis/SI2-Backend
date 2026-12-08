@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: taji-repechaje-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-taji_repechaje}
+      POSTGRES_USER: ${POSTGRES_USER:-taji_repechaje}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Define POSTGRES_PASSWORD en .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - taji_repechaje_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-taji_repechaje} -d ${POSTGRES_DB:-taji_repechaje}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  taji_repechaje_pgdata:
+    name: taji_repechaje_pgdata

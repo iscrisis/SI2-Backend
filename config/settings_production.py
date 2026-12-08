@@ -6,7 +6,7 @@ DEBUG = False
 if not env.str("DJANGO_SECRET_KEY", default="") and Path("/etc/taji/backend.env").exists():
     environ.Env.read_env("/etc/taji/backend.env")
 SECRET_KEY = env("DJANGO_SECRET_KEY", default="")
-ALLOWED_HOSTS = env.list("ALLOWED_HOSTS", default=["127.0.0.1", "localhost", "167.86.106.105"])
+ALLOWED_HOSTS = env.list("ALLOWED_HOSTS", default=["127.0.0.1", "localhost"])
 if not SECRET_KEY or len(SECRET_KEY) < 50 or SECRET_KEY.startswith("django-insecure-"):
     raise ImproperlyConfigured("Configure a random DJANGO_SECRET_KEY of at least 50 characters.")
 if not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS:

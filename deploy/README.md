@@ -2,7 +2,7 @@
 
 El instalador está preparado para Ubuntu 24.04 o Debian 12 y posteriores, con
 systemd. Instala Python, venv, PostgreSQL, Nginx, Gunicorn, Certbot y dependencias.
-Usa `main` de https://github.com/Gerstep360/Taji-Backend.git.
+Usa la rama `main` del repositorio configurado para el proyecto.
 
 ## Primera instalación
 
@@ -15,8 +15,8 @@ Usa `main` de https://github.com/Gerstep360/Taji-Backend.git.
 ```bash
 sudo apt-get update
 sudo apt-get install -y git
-git clone https://github.com/Gerstep360/Taji-Backend.git
-cd Taji-Backend
+git clone <URL_DE_TU_REPOSITORIO_BACKEND> SI2-Backend
+cd SI2-Backend
 sudo bash deploy/vps.sh install api.ejemplo.com correo@ejemplo.com https://web.ejemplo.com
 ```
 

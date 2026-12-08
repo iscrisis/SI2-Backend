@@ -2,7 +2,7 @@ name: Backend checks
 
 on:
   push:
-    branches: [main, Gerstep]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
