@@ -1,4 +1,10 @@
-﻿from .settings import *  # noqa: F403
+﻿import os
+
+# Única excepción a "solo PostgreSQL": permite importar la configuración base
+# sin DATABASE_URL. La base se reemplaza por SQLite en memoria justo debajo.
+os.environ["TAJI_TEST_SETTINGS"] = "1"
+
+from .settings import *  # noqa: E402,F403
 
 
 DATABASES = {  # noqa: F405

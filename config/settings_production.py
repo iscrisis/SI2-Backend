@@ -1,4 +1,4 @@
-"""Production settings for the Nginx + Gunicorn VPS deployment."""
+"""Configuración de producción (Gunicorn detrás de Nginx/proxy HTTPS; PostgreSQL local o Neon)."""
 from django.core.exceptions import ImproperlyConfigured
 from .settings import *  # noqa: F403
 
@@ -11,24 +11,60 @@ if not SECRET_KEY or len(SECRET_KEY) < 50 or SECRET_KEY.startswith("django-insec
     raise ImproperlyConfigured("Configure a random DJANGO_SECRET_KEY of at least 50 characters.")
 if not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS:
     raise ImproperlyConfigured("Production requires explicit ALLOWED_HOSTS.")
-DATABASES = {"default": env.db("DATABASE_URL")}
-DATABASES["default"]["CONN_MAX_AGE"] = 60
-# Sin esta comprobacion, Django reutiliza una conexion cacheada sin verificar
-# que PostgreSQL la siga aceptando. El despliegue reinicia PostgreSQL, y los
-# workers de Gunicorn sobreviven a ese reinicio con conexiones ya muertas: la
-# siguiente peticion que las toque recibe `OperationalError` y el manejador de
-# errores la traducía a un 503 "La base de datos no esta disponible
-# temporalmente". Con la comprobacion, Django detecta la conexion cerrada y
-# abre otra de forma transparente.
+# Siempre PostgreSQL explícito: en producción no existe la excepción de pruebas.
+# `postgres_database_config` ya activa CONN_HEALTH_CHECKS: el despliegue reinicia
+# PostgreSQL (o Neon suspende el cómputo) y los workers de Gunicorn conservan
+# conexiones muertas; con la comprobación Django abre otra de forma transparente.
+DATABASES = add_direct_database({"default": postgres_database_config()})  # noqa: F405
 DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
-IS_SECURE = env.bool("COOKIE_SECURE", default=False)
+for _alias, _database in DATABASES.items():
+    _host = (_database.get("HOST") or "").strip()
+    _sslmode = (_database.get("OPTIONS") or {}).get("sslmode", "")
+    if _host not in LOCAL_DB_HOSTS and _sslmode not in ("require", "verify-ca", "verify-full"):  # noqa: F405
+        raise ImproperlyConfigured(
+            f"La base '{_alias}' ({_host}) es remota y no exige SSL. Agrega ?sslmode=require a la URL."
+        )
+
+# --- HTTPS y cookies: seguros por defecto ---
+IS_SECURE = env.bool("COOKIE_SECURE", default=True)
 AUTH_COOKIE_SECURE = SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = IS_SECURE
-SECURE_SSL_REDIRECT = env.bool("SECURE_SSL_REDIRECT", default=False)
+SECURE_SSL_REDIRECT = env.bool("SECURE_SSL_REDIRECT", default=True)
 if IS_SECURE:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
-    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_SECONDS = env.int("SECURE_HSTS_SECONDS", default=31536000)
     SECURE_HSTS_INCLUDE_SUBDOMAINS = False
     SECURE_HSTS_PRELOAD = False
+CSRF_COOKIE_HTTPONLY = True
+
+# La sesión web viaja en cookies HttpOnly. La protección CSRF se apoya en
+# SameSite=Lax/Strict (el navegador no envía la cookie en peticiones POST de
+# otro sitio) y en la verificación de `Origin` de `CookieJWTAuthentication`.
+# SameSite=None enviaría la cookie desde cualquier sitio: no se admite.
+AUTH_COOKIE_SAMESITE = env("COOKIE_SAMESITE", default="Lax")
+if AUTH_COOKIE_SAMESITE not in ("Lax", "Strict"):
+    raise ImproperlyConfigured(
+        "COOKIE_SAMESITE debe ser 'Lax' o 'Strict' en producción. Sirve la Web y la API "
+        "bajo el mismo sitio (p. ej. https://taji.example.com y https://taji.example.com/api/)."
+    )
+SESSION_COOKIE_SAMESITE = CSRF_COOKIE_SAMESITE = AUTH_COOKIE_SAMESITE
+
+# --- CORS / CSRF: solo orígenes HTTPS explícitos ---
+def _origin(url):
+    parsed = urlparse(url.strip())  # noqa: F405
+    return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else url.strip()
+
+
+FRONTEND_URLS = env.list("FRONTEND_URLS", default=[])
+CORS_ALLOWED_ORIGINS = [_origin(url) for url in FRONTEND_URLS if url.strip()]
+if not CORS_ALLOWED_ORIGINS:
+    raise ImproperlyConfigured("Producción requiere FRONTEND_URLS con el origen HTTPS de la Web.")
+_insecure_origins = [origin for origin in CORS_ALLOWED_ORIGINS if not origin.startswith("https://")]
+if _insecure_origins:
+    raise ImproperlyConfigured(
+        f"FRONTEND_URLS solo admite orígenes HTTPS en producción: {', '.join(_insecure_origins)}"
+    )
+CORS_ALLOWED_ORIGIN_REGEXES = []
+CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
 # This installer controls one hostname, not its descendant domains or the browser
 # preload list. Keep all other deployment checks enabled and fatal in vps.sh.
 SILENCED_SYSTEM_CHECKS = ["security.W005", "security.W021"]

@@ -1,5 +1,7 @@
 """Vistas y endpoints para la capa SaaS Multi-Tenant (Sección 21, 31, 35 de multitenant_saas_optimizado.md)."""
 
+import logging
+
 from django.db.models import Count, Q
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import generics, status, viewsets
@@ -23,6 +25,8 @@ from tenancy.serializers import (
     TenantSwitchRequestSerializer,
 )
 from tenancy.services import TenantProvisioningService
+
+logger = logging.getLogger(__name__)
 
 
 @extend_schema_view(
@@ -355,10 +359,50 @@ from tenancy.serializers import (
 )
 from tenancy.stripe_service import (
     confirm_sandbox_payment,
+    confirm_subscription_payment,
     create_subscription_intent,
+    is_sandbox_payment,
     process_stripe_webhook_event,
+    stripe_sandbox_enabled,
     verify_event,
 )
+from rest_framework.exceptions import NotAuthenticated
+
+
+def authorized_billing_condominium(request, condominium_id=None) -> Condominium:
+    """
+    Condominio cuya suscripción puede gestionar el usuario autenticado.
+
+    Sin `condominium_id` se usa el tenant activo de la petición. Solo se acepta
+    si el usuario es superusuario o administrador con membresía activa en ese
+    condominio. Nunca se recurre al "primer condominio" de la base: eso permitía
+    pagar o activar planes de condominios ajenos.
+    """
+    user = request.user
+    if not (user and user.is_authenticated):
+        raise NotAuthenticated("Inicia sesión para gestionar la suscripción del condominio.")
+
+    if condominium_id:
+        condo = Condominium.objects.filter(id=condominium_id, is_active=True).first()
+    else:
+        condo = getattr(request, "tenant", None) or TenantContext.get_current_tenant()
+    if not condo:
+        raise ValidationError({"condominium_id": ["Selecciona un condominio activo."]})
+
+    if user.is_superuser:
+        return condo
+    membership = (
+        TenantMembership.objects.filter(user=user, condominium=condo, is_active=True)
+        .select_related("role")
+        .first()
+    )
+    role_slug = ((membership.role.slug if membership and membership.role else "") or "").lower()
+    is_admin = bool(membership) and (
+        "admin" in role_slug or user.has_system_permission("manage_settings")
+    )
+    if not is_admin:
+        raise PermissionDenied("Solo el administrador de este condominio puede gestionar su suscripción.")
+    return condo
 
 
 class SubscriptionPlansView(APIView):
@@ -490,17 +534,12 @@ class CreateSubscriptionIntentView(APIView):
         plan_id = serializer.validated_data["plan_id"]
         condo_id = serializer.validated_data.get("condominium_id")
 
+        # Visitante sin cuenta (página de bienvenida): solo una vista previa del
+        # importe, sin registrar ningún pago. Pedir un intent para un condominio
+        # concreto exige ser su administrador.
         condo = None
-        if condo_id:
-            condo = Condominium.objects.filter(id=condo_id, is_active=True).first()
-        elif request.user.is_authenticated:
-            condo = getattr(request, "tenant", None) or TenantContext.get_current_tenant()
-            if not condo and hasattr(request.user, "tenant_memberships"):
-                m = request.user.tenant_memberships.filter(is_active=True).order_by("-is_default").first()
-                if m:
-                    condo = m.condominium
-            if not condo:
-                condo = Condominium.objects.filter(is_active=True).first()
+        if request.user.is_authenticated or condo_id:
+            condo = authorized_billing_condominium(request, condo_id)
 
         plan = SubscriptionPlan.objects.filter(id=plan_id, is_active=True).first()
         if not plan:
@@ -540,11 +579,18 @@ class CreateSubscriptionIntentView(APIView):
 
 class ConfirmSandboxPaymentView(APIView):
     """
-    Confirma un pago en entorno Sandbox de Stripe para pruebas ágiles.
-    Idéntico a /stripe-sandbox-confirm de Primer examen y DrapeMind CU11.
+    Confirma un pago simulado (sin pasarela real) para demostraciones y pruebas.
+
+    Reglas de seguridad:
+    * Requiere sesión y ser administrador del condominio del pago.
+    * Solo existe mientras no haya clave real de Stripe; con pasarela real, la
+      aprobación llega únicamente por el webhook firmado.
+    * Solo confirma pagos `PENDIENTE` emitidos en modo sandbox.
+    * Ya no devuelve un pago "APROBADO" ficticio cuando algo falla: un error es
+      un error, y la suscripción no cambia.
     """
 
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["SaaS - Suscripciones"],
@@ -558,48 +604,35 @@ class ConfirmSandboxPaymentView(APIView):
         plan_id = serializer.validated_data.get("plan_id")
         condo_id = serializer.validated_data.get("condominium_id")
 
-        if not condo_id and request.user.is_authenticated:
-            condo = getattr(request, "tenant", None) or TenantContext.get_current_tenant()
-            if not condo and hasattr(request.user, "tenant_memberships"):
-                m = request.user.tenant_memberships.filter(is_active=True).order_by("-is_default").first()
-                if m:
-                    condo = m.condominium
-            if not condo:
-                condo = Condominium.objects.filter(is_active=True).first()
-            if condo:
-                condo_id = condo.id
+        if not stripe_sandbox_enabled():
+            raise PermissionDenied(
+                "La confirmación simulada no está disponible: los pagos se aprueban mediante Stripe."
+            )
 
-        if payment_id or condo_id:
-            try:
-                payment = confirm_sandbox_payment(
-                    payment_id=payment_id,
-                    user=request.user if request.user.is_authenticated else None,
-                    plan_id=plan_id,
-                    condo_id=condo_id,
-                )
+        if payment_id:
+            payment = (
+                SaaSPayment.objects.select_related("condominium", "plan").filter(id=payment_id).first()
+            )
+            if not payment:
+                raise NotFound("Registro de pago no encontrado.")
+            authorized_billing_condominium(request, payment.condominium_id)
+            if payment.status == SaaSPayment.Status.APROBADO:
                 return Response(SaaSPaymentSerializer(payment).data, status=status.HTTP_200_OK)
-            except Exception as exc:
-                logger.warning("Error confirmando pago sandbox: %s", exc)
+            if payment.status != SaaSPayment.Status.PENDIENTE or not is_sandbox_payment(payment):
+                raise ValidationError(
+                    {"payment_id": ["Solo se pueden confirmar pagos simulados pendientes."]}
+                )
+            payment = confirm_subscription_payment(payment, SaaSPayment.Status.APROBADO)
+            return Response(SaaSPaymentSerializer(payment).data, status=status.HTTP_200_OK)
 
-        # Fallback para simulación en Welcome / Onboarding antes de crear el condominio
-        from uuid import uuid4
-        plan = SubscriptionPlan.objects.filter(id=plan_id).first() if plan_id else None
-        return Response(
-            {
-                "id": 0,
-                "condominium_id": condo_id or 0,
-                "plan_id": plan.id if plan else 1,
-                "plan_name": plan.name if plan else "Plan Suscripción",
-                "amount": str(plan.price_bob if plan else 350),
-                "currency": "bob",
-                "provider": "stripe",
-                "status": "APROBADO",
-                "payment_intent_id": f"pi_sandbox_simulated_{uuid4().hex[:10]}",
-                "created_at": timezone.now().isoformat(),
-                "updated_at": timezone.now().isoformat(),
-            },
-            status=status.HTTP_200_OK,
+        condo = authorized_billing_condominium(request, condo_id)
+        payment = confirm_sandbox_payment(
+            payment_id=None,
+            user=request.user,
+            plan_id=plan_id,
+            condo_id=condo.id,
         )
+        return Response(SaaSPaymentSerializer(payment).data, status=status.HTTP_200_OK)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -739,12 +772,11 @@ class SaaSCondominiumRegisterView(APIView):
         full_name_parts = data["admin_name"].strip().split(" ", 1)
         first_name = full_name_parts[0]
         last_name = full_name_parts[1] if len(full_name_parts) > 1 else ""
-        doc_num = data.get("admin_document") or data.get("admin_phone") or "CI-PENDIENTE"
-
         person = Person.objects.create(
             first_name=first_name,
             last_name=last_name,
-            document_number=doc_num,
+            # NULL cuando no se informa: nunca un identificador compartido.
+            document_number=data.get("admin_document"),
             phone=data.get("admin_phone", ""),
         )
 
@@ -783,49 +815,37 @@ class SaaSCondominiumRegisterView(APIView):
         now = timezone.now()
         payment_method = data.get("payment_method", "TRIAL")
 
+        payment_pending = False
         if payment_method == "STRIPE":
-            payment_id = data.get("payment_id")
-            payment = None
-            if payment_id:
-                payment = SaaSPayment.objects.filter(id=payment_id).first()
-
-            if payment:
-                payment.condominium = condominium
-                payment.user = user
-                payment.status = SaaSPayment.Status.APROBADO
-                payment.save(update_fields=["condominium", "user", "status", "updated_at"])
-            else:
-                from uuid import uuid4
-                payment = SaaSPayment.objects.create(
-                    condominium=condominium,
-                    plan=plan,
-                    user=user,
-                    amount=plan.price_bob,
-                    currency=getattr(settings, "STRIPE_CURRENCY", "bob").lower(),
-                    provider="stripe",
-                    status=SaaSPayment.Status.APROBADO,
-                    payment_intent_id=f"pi_sandbox_{condominium.id}_{uuid4().hex[:10]}",
-                    idempotency_key=f"onboard-stripe-{condominium.id}-{uuid4().hex[:8]}",
-                    metadata={"onboarding": True, "sandbox": True},
-                )
-
-            subscription = TenantSubscription.objects.create(
+            # En este punto el condominio acaba de crearse: no puede existir un
+            # pago confirmado para él. El `payment_id` del cliente se ignora a
+            # propósito (antes se reasignaba un pago cualquiera y se marcaba
+            # APROBADO). Se registra el cobro como PENDIENTE y la suscripción
+            # arranca en prueba; pasa a ACTIVE solo cuando el pago se confirma
+            # (webhook de Stripe o confirmación sandbox del administrador).
+            from uuid import uuid4
+            SaaSPayment.objects.create(
                 condominium=condominium,
                 plan=plan,
-                status=TenantSubscription.Status.ACTIVE,
-                current_period_start=now,
-                current_period_end=now + timedelta(days=30),
+                user=user,
+                amount=plan.price_bob,
+                currency=getattr(settings, "STRIPE_CURRENCY", "bob").lower(),
+                provider="stripe",
+                status=SaaSPayment.Status.PENDIENTE,
+                idempotency_key=f"onboard-stripe-{condominium.id}-{uuid4().hex[:8]}",
+                metadata={"onboarding": True},
             )
-        else:
-            # 14 días de prueba gratuita
-            subscription = TenantSubscription.objects.create(
-                condominium=condominium,
-                plan=plan,
-                status=TenantSubscription.Status.TRIAL,
-                trial_ends_at=now + timedelta(days=14),
-                current_period_start=now,
-                current_period_end=now + timedelta(days=14),
-            )
+            payment_pending = True
+
+        # 14 días de prueba gratuita (también mientras el pago está pendiente).
+        subscription = TenantSubscription.objects.create(
+            condominium=condominium,
+            plan=plan,
+            status=TenantSubscription.Status.TRIAL,
+            trial_ends_at=now + timedelta(days=14),
+            current_period_start=now,
+            current_period_end=now + timedelta(days=14),
+        )
 
         # 6. Guardar tenant activo en sesión
         if hasattr(request, "session"):
@@ -843,6 +863,7 @@ class SaaSCondominiumRegisterView(APIView):
                 "plan_name": plan.name,
                 "status": subscription.status,
                 "days_left": 14 if subscription.status == "TRIAL" else 30,
+                "payment_pending": payment_pending,
             },
             "access": tokens["access"],
             "refresh": tokens["refresh"],

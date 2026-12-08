@@ -1,3 +1,4 @@
+import os
 from datetime import timedelta
 from pathlib import Path
 
@@ -27,6 +28,7 @@ INSTALLED_APPS = [
     "rest_framework",
     "rest_framework_simplejwt.token_blacklist",
     "drf_spectacular",
+    "config.apps.TajiConfig",
     "accounts.apps.AccountsConfig",
     "condominiums.apps.CondominiumsConfig",
     "auditlog.apps.AuditlogConfig",
@@ -41,6 +43,8 @@ INSTALLED_APPS = [
     "paquetes.paquete1_usuarios_condominio.cu02_roles_permisos.apps.Cu02RolesPermisosConfig",
     "paquetes.paquete5_servicios_comunidad.cu28_comunicados_notificaciones.apps.Cu28ComunicadosNotificacionesConfig",
     "paquetes.paquete6_reportes_analitica.cu31_reportes.apps.Cu31ReportesConfig",
+    "paquetes.paquete8_seguridad_inteligente.cu38_prueba_vida.apps.Cu38PruebaVidaConfig",
+    "paquetes.paquete8_seguridad_inteligente.cu39_aforo_evacuacion.apps.Cu39AforoEvacuacionConfig",
 ]
 
 MIDDLEWARE = [
@@ -72,34 +76,91 @@ TEMPLATES = [
 ]
 WSGI_APPLICATION = "config.wsgi.application"
 
-import socket
+from django.core.exceptions import ImproperlyConfigured
 
-def _is_postgres_listening(host="127.0.0.1", port=5432):
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(0.05)
-        res = s.connect_ex((host, port))
-        s.close()
-        return res == 0
-    except Exception:
-        return False
+POSTGRES_ENGINE = "django.db.backends.postgresql"
 
-_env_db = env.db("DATABASE_URL", default="postgresql://postgres:root@localhost:5432/taji")
 
-if _env_db["ENGINE"] == "django.db.backends.postgresql" and not _is_postgres_listening(
-    host=_env_db.get("HOST") or "127.0.0.1",
-    port=int(_env_db.get("PORT") or 5432),
-):
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.sqlite3",
-            "NAME": BASE_DIR / "db.sqlite3",
-        }
-    }
+LOCAL_DB_HOSTS = {"", "localhost", "127.0.0.1", "::1"}
+
+
+def is_pooled_host(host):
+    """Endpoint con PgBouncer (Neon: `ep-xxx-pooler.region.aws.neon.tech`)."""
+    return env.bool("DB_POOLER", default="-pooler." in (host or ""))
+
+
+def postgres_database_config(conn_max_age_default=60, url_var="DATABASE_URL"):
+    """
+    Configuración explícita de PostgreSQL a partir de `DATABASE_URL`.
+
+    TAJI solo funciona sobre PostgreSQL (triggers de auditoría, `EXCLUDE` de
+    reservas, `select_for_update(skip_locked)`). Antes, si el puerto no
+    respondía en 50 ms se cambiaba en silencio a `db.sqlite3`: con una base
+    remota (Neon) la aplicación arrancaba sobre SQLite y los datos se perdían.
+    Ahora una configuración ausente o distinta de PostgreSQL detiene el
+    arranque con un mensaje claro, y una base caída falla al conectar (ver
+    `config.checks`) en lugar de ser sustituida.
+    """
+    raw_url = env.str(url_var, default="").strip()
+    if not raw_url:
+        raise ImproperlyConfigured(
+            f"{url_var} no está definida. TAJI requiere PostgreSQL: define "
+            f"{url_var}=postgresql://usuario:clave@host:5432/base en .env "
+            "(para Neon agrega ?sslmode=require)."
+        )
+    config = env.db_url_config(raw_url)
+    if config.get("ENGINE") != POSTGRES_ENGINE:
+        raise ImproperlyConfigured(
+            f"{url_var} usa el motor '{config.get('ENGINE')}'. TAJI solo admite "
+            "PostgreSQL (esquema postgresql://)."
+        )
+    if is_pooled_host(config.get("HOST")):
+        # PgBouncer en modo transacción (pooler de Neon) no conserva cursores
+        # del lado servidor entre transacciones; `.iterator()` fallaría.
+        config["DISABLE_SERVER_SIDE_CURSORS"] = True
+    config["CONN_MAX_AGE"] = env.int("DB_CONN_MAX_AGE", default=conn_max_age_default)
+    # Reabre de forma transparente conexiones que el servidor cerró (reinicios,
+    # suspensión por inactividad en Neon) en vez de responder 503.
+    config["CONN_HEALTH_CHECKS"] = True
+    options = config.setdefault("OPTIONS", {})
+    # Falla rápido y con error explícito si el servidor no responde.
+    options.setdefault("connect_timeout", env.int("DB_CONNECT_TIMEOUT", default=10))
+    return config
+
+
+# `config.settings_test` activa esta bandera antes de importar este módulo y
+# reemplaza inmediatamente DATABASES por SQLite en memoria. Fuera de las pruebas
+# no existe ningún camino hacia SQLite.
+if os.environ.get("TAJI_TEST_SETTINGS") == "1" and not env.str("DATABASE_URL", default="").strip():
+    DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
 else:
-    DATABASES = {"default": _env_db}
-    if DATABASES["default"]["ENGINE"] != "django.db.backends.sqlite3":
-        DATABASES["default"]["CONN_MAX_AGE"] = env.int("DB_CONN_MAX_AGE", default=60)
+    DATABASES = {"default": postgres_database_config()}
+
+
+def add_direct_database(databases):
+    """
+    Conexión directa opcional para migraciones (Neon recomienda no migrar a
+    través del pooler). Apunta a la misma base que `default`:
+
+        python manage.py migrate --database direct
+
+    En pruebas es un espejo de `default`, así que no crea una segunda base.
+    """
+    # Se aceptan ambos nombres: DIRECT_DATABASE_URL (el que escribe vps.sh) y
+    # DATABASE_URL_DIRECT (el usado en el .env local con Neon).
+    url_var = next(
+        (name for name in ("DIRECT_DATABASE_URL", "DATABASE_URL_DIRECT") if env.str(name, default="").strip()),
+        None,
+    )
+    if url_var:
+        direct = postgres_database_config(conn_max_age_default=0, url_var=url_var)
+        direct["TEST"] = {"MIRROR": "default"}
+        databases["direct"] = direct
+    return databases
+
+
+if "sqlite3" not in DATABASES["default"]["ENGINE"]:
+    add_direct_database(DATABASES)
 
 AUTH_USER_MODEL = "accounts.User"
 AUTH_PASSWORD_VALIDATORS = [
@@ -135,6 +196,12 @@ FRONTEND_URLS = env.list(
 )
 CORS_ALLOWED_ORIGINS = [_clean_cors_origin(url) for url in FRONTEND_URLS if url]
 CORS_ALLOW_CREDENTIALS = True
+# El dashboard y los reportes de CU30 envían el condominio activo en
+# `X-Tenant-ID` (que TenantResolver valida contra la membresía). Sin declararla,
+# el navegador bloqueaba el preflight CORS y el dashboard nunca cargaba.
+from corsheaders.defaults import default_headers as _cors_default_headers
+
+CORS_ALLOW_HEADERS = (*_cors_default_headers, "x-tenant-id", "x-condominium-id")
 CORS_ALLOWED_ORIGIN_REGEXES = (
     [r"^http://(?:localhost|127\.0\.0\.1|(?:\d{1,3}\.){3}\d{1,3}):4200$"]
     if DEBUG

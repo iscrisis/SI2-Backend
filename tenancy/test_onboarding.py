@@ -53,13 +53,33 @@ class OnboardingFlowTests(APITestCase):
         response = client.get(reverse("turnos-seguridad-list"), HTTP_X_TENANT_ID=str(second.data["condominium"]["id"]))
         self.assertEqual(response.status_code, 403)
 
-    def test_current_stripe_onboarding_uses_simulated_payment_without_external_charge(self):
+    def test_stripe_onboarding_without_confirmed_payment_is_not_active(self):
+        """C3: elegir Stripe no activa el plan; el pago queda pendiente y la suscripción en prueba."""
         payload = self.payload()
         payload["payment_method"] = "STRIPE"
         with patch("tenancy.stripe_service._stripe_request", side_effect=AssertionError("No debe cobrar")):
             response = self.client.post(reverse("saas-onboarding-register"), payload, format="json")
         self.assertEqual(response.status_code, 201, response.data)
-        payment = SaaSPayment.objects.get(condominium_id=response.data["condominium"]["id"])
-        self.assertTrue(payment.metadata["sandbox"])
-        self.assertEqual(payment.status, "APROBADO")
-        self.assertEqual(response.data["subscription"]["status"], "ACTIVE")
+        condo_id = response.data["condominium"]["id"]
+        payment = SaaSPayment.objects.get(condominium_id=condo_id)
+        self.assertEqual(payment.status, "PENDIENTE")
+        self.assertEqual(response.data["subscription"]["status"], "TRIAL")
+        self.assertTrue(response.data["subscription"]["payment_pending"])
+        self.assertEqual(TenantSubscription.objects.get(condominium_id=condo_id).status, "TRIAL")
+
+    def test_stripe_onboarding_ignores_foreign_payment_id(self):
+        """C3: un payment_id ajeno no se reasigna ni se aprueba durante el alta."""
+        first = self.client.post(reverse("saas-onboarding-register"), self.payload("a"), format="json")
+        self.assertEqual(first.status_code, 201, first.data)
+        foreign = SaaSPayment.objects.create(
+            condominium_id=first.data["condominium"]["id"], plan=self.plan, amount=100,
+            status="PENDIENTE", idempotency_key="foreign-payment",
+        )
+        payload = self.payload("b")
+        payload.update(payment_method="STRIPE", payment_id=foreign.id)
+        second = APIClient().post(reverse("saas-onboarding-register"), payload, format="json")
+        self.assertEqual(second.status_code, 201, second.data)
+        foreign.refresh_from_db()
+        self.assertEqual(foreign.condominium_id, first.data["condominium"]["id"])
+        self.assertEqual(foreign.status, "PENDIENTE")
+        self.assertEqual(second.data["subscription"]["status"], "TRIAL")

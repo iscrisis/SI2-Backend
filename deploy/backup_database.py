@@ -87,7 +87,9 @@ def _require_django_settings(settings_module: str | None) -> None:
 def _database_from_settings():
     from django.conf import settings
 
-    database = settings.DATABASES["default"]
+    # Con Neon, `default` suele ser el pooler (PgBouncer), donde `pg_dump` no es
+    # fiable; si existe la conexión directa se usa esa. Es la misma base.
+    database = settings.DATABASES.get("direct") or settings.DATABASES["default"]
     if database["ENGINE"] != "django.db.backends.postgresql":
         raise BackupError("Esta operacion requiere PostgreSQL como motor de base de datos.")
     return database
@@ -113,6 +115,10 @@ def _pg_environment(database: dict) -> dict:
             "PGDATABASE": database["NAME"],
         }
     )
+    # Bases remotas (Neon) exigen TLS: se propaga el `sslmode` de DATABASE_URL.
+    sslmode = (database.get("OPTIONS") or {}).get("sslmode")
+    if sslmode:
+        environment["PGSSLMODE"] = sslmode
     return environment
 
 

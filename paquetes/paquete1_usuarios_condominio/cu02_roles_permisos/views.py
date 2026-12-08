@@ -10,7 +10,7 @@ from accounts.models import Role, SystemPermission, User
 from accounts.serializers import UserSerializer
 from auditlog.services import record_audit_event
 
-from .permissions import CanManageRoles
+from .permissions import CanEditGlobalRoleTemplates, CanManageRoles
 from .serializers import (
     InternalUserCreateSerializer,
     PendingResidentSerializer,
@@ -62,9 +62,9 @@ class AllPermissionsView(generics.GenericAPIView):
 
 
 class RolePermissionsView(generics.GenericAPIView):
-    """Consulta o actualiza los permisos de un rol específico. Solo Administrador. (CU02)"""
+    """Consulta (Administrador) o actualiza (solo plataforma) los permisos de un rol. (CU02)"""
 
-    permission_classes = [permissions.IsAuthenticated, CanManageRoles]
+    permission_classes = [permissions.IsAuthenticated, CanManageRoles, CanEditGlobalRoleTemplates]
 
     def _get_role(self, slug: str) -> Role:
         try:

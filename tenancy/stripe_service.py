@@ -84,6 +84,22 @@ def _stripe_request(method: str, path: str, *, data=None, key=None) -> dict:
         raise APIException("No se pudo contactar con la pasarela Stripe.") from exc
 
 
+def stripe_sandbox_enabled() -> bool:
+    """
+    La confirmación simulada solo existe mientras no haya una pasarela real.
+
+    Con una clave secreta real (`sk_...` / `rk_...`) la única forma de aprobar un
+    pago es el webhook firmado de Stripe; aceptar una confirmación "sandbox"
+    permitiría activar planes sin cobrar.
+    """
+    secret_key = (getattr(settings, "STRIPE_SECRET_KEY", "") or "").strip()
+    return not (secret_key.startswith("sk_") or secret_key.startswith("rk_"))
+
+
+def is_sandbox_payment(payment: SaaSPayment) -> bool:
+    return (payment.payment_intent_id or "").startswith("pi_sandbox_")
+
+
 def create_subscription_intent(condominium: Condominium, plan: SubscriptionPlan, user) -> dict:
     """
     Crea un PaymentIntent para la suscripción de un condominio a un plan SaaS.

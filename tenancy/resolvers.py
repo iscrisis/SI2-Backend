@@ -46,7 +46,6 @@ class TenantResolver:
         session_identifier = (
             request.session.get("active_tenant_id") if hasattr(request, "session") else None
         )
-        requested_identifier = explicit_header_or_param or session_identifier
 
         # 2. Usuario autenticado (incluye superusuarios con membresías de condominio)
         if is_authenticated:
@@ -99,14 +98,13 @@ class TenantResolver:
             # E. Usuario regular sin membresías
             return None, None, False
 
-        # 4. Fallback retrocompatible para peticiones no autenticadas o usuarios de prueba sin membresía explícita
-        if requested_identifier:
-            tenant = cls._find_tenant(requested_identifier)
-            if tenant:
-                return tenant, None, False
-
-        default_condo = Condominium.objects.filter(is_active=True).first()
-        return default_condo, None, False
+        # 3. Petición sin sesión: nunca hay tenant. Antes se devolvía el condominio
+        # pedido por cabecera/sesión o, en su defecto, el primero de la base, y
+        # cualquier consulta con `TenantAwareManager` o la auditoría de un
+        # endpoint público quedaba atada a un condominio que el visitante no
+        # había demostrado poseer. Los endpoints públicos (login, registro,
+        # planes, listado público) no dependen de un tenant.
+        return None, None, False
 
     @staticmethod
     def _find_tenant(identifier: str | int) -> Optional[Condominium]:

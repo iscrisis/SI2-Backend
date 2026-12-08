@@ -146,6 +146,19 @@ class InternalUserCreateSerializer(serializers.Serializer):
             raise serializers.ValidationError(f"Rol '{slug}' no existe o está inactivo.")
         return slug
 
+    def validate(self, attrs):
+        """Aplica AUTH_PASSWORD_VALIDATORS (antes solo se exigía la longitud)."""
+        from django.contrib.auth import password_validation
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        candidate = User(email=attrs.get("email", ""))
+        candidate.person = Person(first_name=attrs.get("first_name", ""), last_name=attrs.get("last_name", ""))
+        try:
+            password_validation.validate_password(attrs["password"], candidate)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError({"password": list(error.messages)}) from error
+        return attrs
+
     @transaction.atomic
     def create(self, validated_data: dict) -> User:
         role = Role.objects.get(slug=validated_data["role_slug"])

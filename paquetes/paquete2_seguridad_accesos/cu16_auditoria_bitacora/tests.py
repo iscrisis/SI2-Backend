@@ -7,6 +7,8 @@ from rest_framework.test import APITestCase
 
 from accounts.models import Person, Role, SystemPermission, User
 from auditlog.models import AuditEvent
+from condominiums.models import Condominium
+from tenancy.models import TenantMembership
 
 
 class Cu16AuditQueryTestCase(APITestCase):
@@ -31,8 +33,25 @@ class Cu16AuditQueryTestCase(APITestCase):
             email="operador.cu16@test.com", password="Password123!", role=cls.role_admin, person=cls.person_operator
         )
 
+        # La bitácora es por condominio: ambos usuarios pertenecen al mismo tenant.
+        cls.condo = Condominium.objects.create(name="Condominio CU16", slug="cu16")
+        cls.other_condo = Condominium.objects.create(name="Otro condominio CU16", slug="cu16-otro")
+        for user in (cls.admin_user, cls.operator_user):
+            TenantMembership.objects.create(user=user, condominium=cls.condo, role=cls.role_admin, is_default=True)
+
         now = timezone.now()
+        # Evento de otro condominio con el mismo actor: nunca debe aparecer.
+        AuditEvent.objects.create(
+            condominium=cls.other_condo,
+            actor_user=cls.operator_user,
+            action_code="security.shift.opened",
+            resource_type="SecurityShift",
+            resource_id="9999",
+            description="Turno de otro condominio.",
+            occurred_at=now,
+        )
         cls.event1 = AuditEvent.objects.create(
+            condominium=cls.condo,
             actor_user=cls.operator_user,
             action_code="security.shift.opened",
             resource_type="SecurityShift",
@@ -41,6 +60,7 @@ class Cu16AuditQueryTestCase(APITestCase):
             occurred_at=now - timedelta(days=2),
         )
         cls.event2 = AuditEvent.objects.create(
+            condominium=cls.condo,
             actor_user=cls.admin_user,
             action_code="security.shift.closed",
             resource_type="SecurityShift",
@@ -70,7 +90,7 @@ class Cu16AuditQueryTestCase(APITestCase):
         response = self.client.get("/api/v1/audit/?resource_type=SecurityShift")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         results = response.data["results"]
-        self.assertGreaterEqual(len(results), 2)
+        self.assertEqual({row["resource_id"] for row in results}, {"1001", "1002"})
 
     def test_filter_by_date_range(self):
         self.client.force_authenticate(user=self.admin_user)

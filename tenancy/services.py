@@ -7,6 +7,7 @@ from rest_framework.exceptions import ValidationError
 from accounts.models import Role, User
 from auditlog.services import record_audit_event
 from condominiums.models import Condominium, Sector, Unit
+from tenancy.context import TenantContext
 from tenancy.models import TenantMembership
 
 
@@ -100,20 +101,22 @@ class TenantProvisioningService:
                 is_active=True,
             )
 
-        # 5. Auditoría
-        record_audit_event(
-            action_code="saas.tenant.provisioned",
-            resource_type="Condominium",
-            resource_id=condominium.id,
-            description=f"Tenant aprovisionado: {condominium.name} (Slug: {condominium.slug}).",
-            actor_user=actor_user or target_admin,
-            after_data={
-                "id": condominium.id,
-                "name": condominium.name,
-                "slug": condominium.slug,
-                "max_units": condominium.max_units,
-            },
-            request=request,
-        )
+        # 5. Auditoría: el evento pertenece al condominio recién creado, no al
+        # tenant que tuviera activo la sesión desde la que se hizo el alta.
+        with TenantContext.for_tenant(condominium):
+            record_audit_event(
+                action_code="saas.tenant.provisioned",
+                resource_type="Condominium",
+                resource_id=condominium.id,
+                description=f"Tenant aprovisionado: {condominium.name} (Slug: {condominium.slug}).",
+                actor_user=actor_user or target_admin,
+                after_data={
+                    "id": condominium.id,
+                    "name": condominium.name,
+                    "slug": condominium.slug,
+                    "max_units": condominium.max_units,
+                },
+                request=request,
+            )
 
         return condominium

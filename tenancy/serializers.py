@@ -284,7 +284,47 @@ class SaaSCondominiumRegisterSerializer(serializers.Serializer):
     admin_document = serializers.CharField(max_length=40, required=False, allow_blank=True)
     admin_email = serializers.EmailField()
     admin_phone = serializers.CharField(max_length=40, required=False, allow_blank=True)
-    admin_password = serializers.CharField(min_length=8, write_only=True)
+    admin_password = serializers.CharField(write_only=True, trim_whitespace=False, max_length=128)
     plan_code = serializers.CharField(max_length=50, default="profesional")
     payment_method = serializers.ChoiceField(choices=["TRIAL", "STRIPE"], default="TRIAL")
     payment_id = serializers.IntegerField(required=False, allow_null=True)
+
+    def validate_admin_email(self, value):
+        return value.strip().lower()
+
+    def validate_admin_document(self, value):
+        """
+        El documento es opcional. Sin documento se guarda NULL, que la restricción
+        `uq_person_document` admite sin límite. Antes se usaba el literal
+        "CI-PENDIENTE" (o el teléfono): el segundo alta sin documento chocaba con
+        la restricción única y la API respondía 409.
+        """
+        from accounts.models import Person
+
+        document = (value or "").strip()
+        if not document:
+            return None
+        if Person.objects.filter(
+            document_type=Person.DocumentType.CI, document_number=document, document_complement=""
+        ).exists():
+            raise serializers.ValidationError("Ya existe una persona registrada con este documento.")
+        return document
+
+    def validate(self, attrs):
+        """Mismos validadores de contraseña que el resto del sistema (AUTH_PASSWORD_VALIDATORS)."""
+        from django.contrib.auth import password_validation
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        from accounts.models import Person, User
+
+        name_parts = attrs.get("admin_name", "").strip().split(" ", 1)
+        candidate = User(email=attrs.get("admin_email", ""))
+        candidate.person = Person(
+            first_name=name_parts[0],
+            last_name=name_parts[1] if len(name_parts) > 1 else "",
+        )
+        try:
+            password_validation.validate_password(attrs["admin_password"], candidate)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError({"admin_password": list(error.messages)}) from error
+        return attrs

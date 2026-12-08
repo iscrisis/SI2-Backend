@@ -8,6 +8,38 @@ SCRIPT_REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO="${REPO:-$(git -C "$SCRIPT_REPO_DIR" remote get-url origin 2>/dev/null || printf '%s' "$SCRIPT_REPO_DIR")}"
 ENV_FILE=/etc/taji/backend.env
 LOCK_FILE=/var/lock/taji-deploy.lock
+# Base gestionada (p. ej. Neon). Si se define al instalar, no se instala ni se
+# crea PostgreSQL local:
+#   TAJI_DATABASE_URL        URL de la aplicacion (pooler), con ?sslmode=require
+#   TAJI_DIRECT_DATABASE_URL URL directa para migraciones y respaldos (opcional)
+TAJI_DATABASE_URL="${TAJI_DATABASE_URL:-}"
+TAJI_DIRECT_DATABASE_URL="${TAJI_DIRECT_DATABASE_URL:-}"
+
+# True si la base configurada es el PostgreSQL local del servidor.
+uses_local_postgres() {
+    local url
+    if [[ -f $ENV_FILE ]]; then
+        url=$(sed -n 's/^DATABASE_URL=//p' "$ENV_FILE" | tail -n 1)
+    else
+        url=$TAJI_DATABASE_URL
+    fi
+    [[ -z $url || $url == *@127.0.0.1[:/]* || $url == *@localhost[:/]* ]]
+}
+
+# Unidades systemd: dependen de postgresql.service solo con base local.
+postgres_unit_dependency() {
+    if uses_local_postgres; then
+        printf 'After=network.target postgresql.service\nRequires=postgresql.service\n'
+    else
+        printf 'After=network-online.target\nWants=network-online.target\n'
+    fi
+}
+
+restart_database_service() {
+    if uses_local_postgres; then
+        systemctl restart postgresql
+    fi
+}
 
 # --- ANSI Colors & Graphical Effects ---
 CYAN='\033[0;36m'
@@ -298,8 +330,7 @@ do_schedule_backup() {
     cat >/etc/systemd/system/taji-backup.service <<UNIT
 [Unit]
 Description=Respaldo PostgreSQL de Taji (verificado)
-After=postgresql.service
-Requires=postgresql.service
+$(postgres_unit_dependency)
 
 [Service]
 Type=oneshot
@@ -613,7 +644,12 @@ do_deploy_backend() {
     fi
     echo -e "${BRIGHT_GREEN}[OK] Respaldo previo a migrar: $PREMIGRATION_BACKUP${RESET}"
 
-    manage migrate --noinput
+    # Con Neon las migraciones van por la conexion directa (sin PgBouncer).
+    if grep -Eq '^DIRECT_DATABASE_URL=.+' "$ENV_FILE"; then
+        manage migrate --noinput --database direct
+    else
+        manage migrate --noinput
+    fi
     (manage collectstatic --noinput) >/dev/null 2>&1
     chmod -R a+rX "$RELEASE/staticfiles"
 
@@ -832,7 +868,8 @@ run_action() {
         do_update_git
         echo -e "${YELLOW}Reiniciando servicios PostgreSQL, Gunicorn (taji) y Nginx...${RESET}"
         systemctl daemon-reload
-        systemctl restart postgresql taji nginx
+        restart_database_service
+        systemctl restart taji nginx
         echo -e "${BRIGHT_GREEN}[OK] Servicios reiniciados correctamente.${RESET}"
         MODE="health"
     fi
@@ -911,8 +948,8 @@ run_action() {
         read -p " Correo para administracion [admin@$DOMAIN]: " EMAIL
         EMAIL=${EMAIL:-"admin@$DOMAIN"}
 
-        read -p " URL Origen Frontend Web [http://$DOMAIN/taji]: " FRONTEND
-        FRONTEND=${FRONTEND:-"http://$DOMAIN/taji"}
+        read -p " URL Origen Frontend Web [https://$DOMAIN/taji]: " FRONTEND
+        FRONTEND=${FRONTEND:-"https://$DOMAIN/taji"}
     elif [[ $MODE == "install" ]]; then
         DOMAIN=${2:?Falta dominio}
         EMAIL=${3:?Falta email}
@@ -926,7 +963,11 @@ run_action() {
         [[ $ID == ubuntu || $ID == debian ]] || fail 'Este instalador requiere Ubuntu o Debian.'
         export DEBIAN_FRONTEND=noninteractive
 
-        (apt-get update -qq && apt-get install -y -qq python3 python3-venv python3-dev build-essential libpq-dev postgresql postgresql-contrib nginx git curl openssl ca-certificates certbot >/dev/null 2>&1) &
+        # Con base gestionada solo hace falta el cliente (pg_dump para respaldos).
+        DB_PACKAGES="postgresql-client"
+        uses_local_postgres && DB_PACKAGES="postgresql postgresql-contrib"
+        # shellcheck disable=SC2086
+        (apt-get update -qq && apt-get install -y -qq python3 python3-venv python3-dev build-essential libpq-dev $DB_PACKAGES nginx git curl openssl ca-certificates certbot >/dev/null 2>&1) &
         animated_progress_bar $! "Instalando paquetes base de Linux (Python, Postgres, Nginx)"
 
         id taji &>/dev/null || useradd --system --home-dir /var/lib/taji --create-home --shell /usr/sbin/nologin taji
@@ -934,23 +975,35 @@ run_action() {
         install -d -m 0750 -o root -g taji /etc/taji
         install -d -m 0700 /var/backups/taji
         install -d -m 0750 -o taji -g taji /var/lib/taji/media /var/cache/taji
-        systemctl enable --now postgresql nginx >/dev/null 2>&1
+        if uses_local_postgres; then
+            systemctl enable --now postgresql >/dev/null 2>&1
+        fi
+        systemctl enable --now nginx >/dev/null 2>&1
 
         if [[ ! -f $ENV_FILE ]]; then
-            DB_PASSWORD=$(openssl rand -hex 32)
             SECRET=$(openssl rand -hex 48)
             FRONTEND_ORIGIN=$(echo "$FRONTEND" | sed -E 's|(https?://[^/]+).*|\1|')
-            runuser -u postgres -- psql -v ON_ERROR_STOP=1 <<SQL >/dev/null 2>&1 || true
+            [[ $FRONTEND_ORIGIN == https://* ]] || fail 'El origen del frontend debe usar HTTPS (FRONTEND_URLS solo admite https:// en produccion).'
+            if [[ -n $TAJI_DATABASE_URL ]]; then
+                [[ $TAJI_DATABASE_URL == *sslmode=require* || $TAJI_DATABASE_URL == *sslmode=verify-* ]] \
+                    || fail 'TAJI_DATABASE_URL debe incluir ?sslmode=require.'
+                APP_DATABASE_URL=$TAJI_DATABASE_URL
+            else
+                DB_PASSWORD=$(openssl rand -hex 32)
+                runuser -u postgres -- psql -v ON_ERROR_STOP=1 <<SQL >/dev/null 2>&1 || true
 CREATE ROLE taji LOGIN PASSWORD '$DB_PASSWORD';
 CREATE DATABASE taji OWNER taji;
 SQL
+                APP_DATABASE_URL="postgresql://taji:$DB_PASSWORD@127.0.0.1:5432/taji"
+            fi
             cat >"$ENV_FILE" <<ENV
 DJANGO_SETTINGS_MODULE=config.settings_production
 DEBUG=False
 DJANGO_SECRET_KEY=$SECRET
-DATABASE_URL=postgresql://taji:$DB_PASSWORD@127.0.0.1:5432/taji
+DATABASE_URL=$APP_DATABASE_URL
+DIRECT_DATABASE_URL=$TAJI_DIRECT_DATABASE_URL
 ALLOWED_HOSTS=$DOMAIN,localhost,127.0.0.1
-FRONTEND_URLS=$FRONTEND_ORIGIN,http://localhost:4200,http://127.0.0.1:4200
+FRONTEND_URLS=$FRONTEND_ORIGIN
 PASSWORD_RESET_URL=$FRONTEND/restablecer-contrasena
 COOKIE_SECURE=True
 SECURE_SSL_REDIRECT=True
@@ -970,7 +1023,7 @@ QR_SCAN_UNKNOWN_LOG_WINDOW_MINUTES=60
 BACKUP_DIR=/var/backups/taji
 ENV
             chown root:taji "$ENV_FILE"; chmod 0640 "$ENV_FILE"
-            unset DB_PASSWORD SECRET FRONTEND_ORIGIN
+            unset DB_PASSWORD SECRET FRONTEND_ORIGIN APP_DATABASE_URL
         fi
 
         if [[ ! -d $ROOT/repository.git ]]; then
@@ -1066,11 +1119,10 @@ HOOK
         fi
         nginx -t && systemctl reload nginx
 
-        cat >/etc/systemd/system/taji.service <<'SERVICE'
+        cat >/etc/systemd/system/taji.service <<SERVICE
 [Unit]
 Description=Taji Django API
-After=network.target postgresql.service
-Requires=postgresql.service
+$(postgres_unit_dependency)
 
 [Service]
 User=taji

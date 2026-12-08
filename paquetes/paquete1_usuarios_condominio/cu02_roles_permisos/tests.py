@@ -64,6 +64,15 @@ class RoleManagementApiTests(APITestCase):
             role=self.mantenimiento_role,
         )
 
+        # Los roles son plantillas globales: solo la plataforma edita sus permisos.
+        self.platform_admin = User.objects.create_superuser(
+            email="cu2_platform@example.com",
+            password=PASSWORD,
+            first_name="Plataforma",
+            last_name="CU2",
+            role=self.admin_role,
+        )
+
     def _login(self, user: User) -> None:
         self.client.force_authenticate(user=user)
 
@@ -127,7 +136,7 @@ class RoleManagementApiTests(APITestCase):
     # ------ Write: valid updates ------
 
     def test_admin_can_update_valid_role_permissions(self):
-        self._login(self.admin_user)
+        self._login(self.platform_admin)
         new_perms = ["validate_visits", "register_entry_exit"]
         response = self.client.patch(
             self.role_permissions_url("seguridad"),
@@ -141,11 +150,29 @@ class RoleManagementApiTests(APITestCase):
         db_codes = set(self.seguridad_role.permissions.values_list("code", flat=True))
         self.assertEqual(db_codes, set(new_perms))
 
+    def test_condominium_admin_cannot_edit_global_role_permissions(self):
+        """C4: un admin de condominio no puede alterar roles compartidos por todos los tenants."""
+        before = set(self.residente_role.permissions.values_list("code", flat=True))
+        self._login(self.admin_user)
+        response = self.client.patch(
+            self.role_permissions_url("residente"),
+            {"permissions": ["view_announcements"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.residente_role.refresh_from_db()
+        self.assertEqual(set(self.residente_role.permissions.values_list("code", flat=True)), before)
+        # La consulta sigue disponible para el administrador del condominio.
+        self.assertEqual(
+            self.client.get(self.role_permissions_url("residente")).status_code,
+            status.HTTP_200_OK,
+        )
+
     # ------ Write: business rule violations ------
 
     def test_cannot_assign_nonexistent_permission(self):
         """A2: Permiso inexistente rechazado."""
-        self._login(self.admin_user)
+        self._login(self.platform_admin)
         response = self.client.patch(
             self.role_permissions_url("seguridad"),
             {"permissions": ["validate_visits", "permiso_que_no_existe"]},
@@ -155,7 +182,7 @@ class RoleManagementApiTests(APITestCase):
 
     def test_cannot_grant_seguridad_register_visits(self):
         """A3: Seguridad no puede crear invitaciones (RN3)."""
-        self._login(self.admin_user)
+        self._login(self.platform_admin)
         response = self.client.patch(
             self.role_permissions_url("seguridad"),
             {"permissions": ["validate_visits", "register_visits"]},
@@ -166,7 +193,7 @@ class RoleManagementApiTests(APITestCase):
 
     def test_cannot_grant_directiva_write_permission(self):
         """A4: Directiva no puede modificar usuarios (RN4)."""
-        self._login(self.admin_user)
+        self._login(self.platform_admin)
         response = self.client.patch(
             self.role_permissions_url("directiva"),
             {"permissions": ["view_reports", "manage_staff"]},
@@ -177,7 +204,7 @@ class RoleManagementApiTests(APITestCase):
 
     def test_cannot_remove_manage_roles_from_administrador(self):
         """A5: Administrador no puede perder manage_roles (RN1)."""
-        self._login(self.admin_user)
+        self._login(self.platform_admin)
         all_except_manage_roles = list(
             SystemPermission.objects.filter(is_active=True)
             .exclude(code="manage_roles")
@@ -193,7 +220,7 @@ class RoleManagementApiTests(APITestCase):
 
     def test_cannot_grant_manage_roles_to_non_admin(self):
         """manage_roles es exclusivo del Administrador (RN1)."""
-        self._login(self.admin_user)
+        self._login(self.platform_admin)
         response = self.client.patch(
             self.role_permissions_url("directiva"),
             {"permissions": ["view_reports", "manage_roles"]},
@@ -203,7 +230,7 @@ class RoleManagementApiTests(APITestCase):
 
     def test_seguridad_cannot_get_employee_permissions(self):
         """RN2: Seguridad y Empleado tienen permisos separados."""
-        self._login(self.admin_user)
+        self._login(self.platform_admin)
         response = self.client.patch(
             self.role_permissions_url("seguridad"),
             {"permissions": ["validate_visits", "view_assigned_work_orders"]},
@@ -213,7 +240,7 @@ class RoleManagementApiTests(APITestCase):
 
     def test_mantenimiento_cannot_get_security_permissions(self):
         """RN2: Empleado operativo no puede tener permisos de portería."""
-        self._login(self.admin_user)
+        self._login(self.platform_admin)
         response = self.client.patch(
             self.role_permissions_url("mantenimiento"),
             {"permissions": ["view_assigned_work_orders", "validate_visits"]},

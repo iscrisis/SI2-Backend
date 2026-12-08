@@ -430,6 +430,16 @@ class FaceVerification(models.Model):
         NO_MATCH = "NO_MATCH", "Sin coincidencia"
         REVIEW = "REVIEW", "Revisión"
 
+    # Condominio en el que se hizo la verificación. Una verificación sin
+    # coincidencia no tiene residente del que deducir el tenant, por eso se
+    # guarda explícitamente. Nulo solo en registros anteriores a este campo.
+    condominium = models.ForeignKey(
+        "condominiums.Condominium",
+        on_delete=models.CASCADE,
+        related_name="face_verifications",
+        null=True,
+        blank=True,
+    )
     # Data URL base64 de la captura del guardia. TextField y no CharField: una
     # foto real de 640x480 en JPEG ocupa cientos de KB y PostgreSQL recortaba
     # el INSERT a varchar(500) lanzando DataError (HTTP 503 en la API).

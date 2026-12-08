@@ -8,7 +8,12 @@ from django.db import migrations, models
 
 def backfill_work_order_tenants(apps, schema_editor):
     WorkOrder = apps.get_model("maintenance", "WorkOrder")
-    orders = WorkOrder.objects.filter(condominium__isnull=True).select_related(
+    # La columna `condominium` se crea en esta misma migración, dentro de la
+    # transacción de `schema_editor.connection`. Consultar por el alias por
+    # defecto abría otra sesión que aún no la ve (p. ej. `migrate --database
+    # direct` con Neon: "column work_order.condominium_id does not exist").
+    alias = schema_editor.connection.alias
+    orders = WorkOrder.objects.using(alias).filter(condominium__isnull=True).select_related(
         "asset__sector",
         "maintenance_plan__asset__sector",
         "incident__sector",
@@ -42,7 +47,7 @@ def backfill_work_order_tenants(apps, schema_editor):
         }
         if len(tenant_ids) == 1:
             order.condominium_id = tenant_ids.pop()
-            order.save(update_fields=("condominium",))
+            order.save(using=alias, update_fields=("condominium",))
 
 
 class Migration(migrations.Migration):

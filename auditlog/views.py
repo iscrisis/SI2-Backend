@@ -7,6 +7,26 @@ from .models import AuditEvent
 from .serializers import AuditEventSerializer
 
 
+def scope_audit_events(request, queryset):
+    """
+    Restringe la bitácora al condominio activo.
+
+    * Superusuario en modo global (sin tenant activo): ve toda la plataforma.
+    * Cualquier otro caso: solo eventos con `condominium_id` del tenant activo.
+      Los eventos sin condominio (globales o heredados) quedan fuera, porque no
+      se puede garantizar que pertenezcan a este tenant.
+    * Sin tenant activo y sin ser superusuario: nada.
+    """
+    from tenancy.context import TenantContext
+
+    tenant = getattr(request, "tenant", None) or TenantContext.get_current_tenant()
+    if tenant is None:
+        if request.user.is_superuser:
+            return queryset
+        return queryset.none()
+    return queryset.filter(condominium_id=tenant.pk)
+
+
 class CanViewAuditLog(BasePermission):
     message = "No tienes permiso para consultar los registros de auditoría del sistema."
 
@@ -38,7 +58,7 @@ class AuditEventListView(generics.ListAPIView):
         ],
     )
     def get_queryset(self):
-        qs = AuditEvent.objects.select_related("actor_user").all()
+        qs = scope_audit_events(self.request, AuditEvent.objects.select_related("actor_user").all())
 
         search = self.request.query_params.get("search", "").strip()
         if search:

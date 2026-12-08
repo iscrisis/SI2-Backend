@@ -11,7 +11,8 @@ except ImportError:
     HAS_PIL = False
 
 from accounts.models import User, Person
-from condominiums.models import Resident
+from condominiums.models import Condominium, Resident
+from tenancy.models import TenantMembership
 from security.models import BiometricReference, FaceVerification, AccessEvent
 from paquetes.paquete2_seguridad_accesos.cu17_verificacion_facial.facial_engine import (
     extract_face_embedding,
@@ -59,6 +60,9 @@ class FaceVerificationTestCase(TestCase):
             last_name="Facial",
             password="AdminPassword123!",
         )
+        # La biometría opera siempre dentro de un condominio activo.
+        self.condo = Condominium.objects.create(name="Condominio Facial", slug="facial")
+        TenantMembership.objects.create(user=self.admin_user, condominium=self.condo, is_default=True)
         self.client.force_authenticate(user=self.admin_user)
 
         self.person = Person.objects.create(
@@ -69,6 +73,7 @@ class FaceVerificationTestCase(TestCase):
         )
         self.resident = Resident.objects.create(
             person=self.person,
+            condominium=self.condo,
             status=Resident.Status.ACTIVE,
         )
 

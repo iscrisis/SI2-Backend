@@ -5,8 +5,11 @@ from django.views.decorators.cache import never_cache
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.response import Response
+
+from tenancy.context import TenantContext
 
 from condominiums.models import Resident, Staff
 from security.models import BiometricReference, FaceVerification, AccessEvent
@@ -32,6 +35,32 @@ from paquetes.paquete2_seguridad_accesos.cu17_verificacion_facial.serializers im
 )
 
 
+def active_tenant(request):
+    return getattr(request, "tenant", None) or TenantContext.get_current_tenant()
+
+
+class RequiresActiveTenant(BasePermission):
+    """
+    La biometría solo opera dentro de un condominio concreto.
+
+    Sin tenant activo (incluido el superusuario en modo global) se rechaza: una
+    búsqueda 1:N sin contexto compararía rostros contra residentes de todos los
+    condominios. El administrador de plataforma debe indicar el condominio
+    (cabecera `X-Tenant-ID`).
+    """
+
+    message = "Selecciona un condominio activo para usar la verificación facial."
+
+    def has_permission(self, request, view):
+        return active_tenant(request) is not None
+
+
+def tenant_resident_or_none(tenant, resident_id):
+    if not resident_id:
+        return None
+    return Resident.objects.filter(id=resident_id, condominium=tenant).select_related("person").first()
+
+
 @extend_schema_view(
     list=extend_schema(
         tags=["Verificación Facial y Biometría (CU17)"],
@@ -52,7 +81,7 @@ class BiometricReferenceViewSet(viewsets.ModelViewSet):
     """API para la gestión y versionado de referencias biométricas de residentes (CU17 / RF-17)."""
 
     serializer_class = BiometricReferenceSerializer
-    permission_classes = [IsAuthenticated, CanManageFaceVerification]
+    permission_classes = [IsAuthenticated, CanManageFaceVerification, RequiresActiveTenant]
 
     def perform_destroy(self, instance):
         resident = instance.resident
@@ -65,7 +94,10 @@ class BiometricReferenceViewSet(viewsets.ModelViewSet):
                 latest.save(update_fields=["is_active"])
 
     def get_queryset(self):
-        queryset = BiometricReference.objects.select_related("resident__person", "enrolled_by_user")
+        # Solo referencias de residentes del condominio activo.
+        queryset = BiometricReference.objects.select_related("resident__person", "enrolled_by_user").filter(
+            resident__condominium=active_tenant(self.request)
+        )
         resident_id = self.request.query_params.get("resident_id")
         is_active = self.request.query_params.get("is_active")
         search = self.request.query_params.get("search", "").strip()
@@ -99,7 +131,9 @@ class BiometricReferenceViewSet(viewsets.ModelViewSet):
         reference_image = serializer.validated_data.get("reference_image") or ""
         images = serializer.validated_data.get("images") or []
 
-        resident = Resident.objects.select_related("person").get(id=resident_id)
+        resident = tenant_resident_or_none(active_tenant(request), resident_id)
+        if resident is None:
+            raise NotFound("El residente no pertenece al condominio activo.")
 
         if images:
             enroll_res = process_multi_image_enrollment(images)
@@ -145,9 +179,9 @@ class BiometricReferenceViewSet(viewsets.ModelViewSet):
     )
     @action(detail=False, methods=["get"], url_path=r"resident/(?P<resident_id>\d+)/history")
     def resident_history(self, request, resident_id=None):
-        references = BiometricReference.objects.filter(resident_id=resident_id).select_related(
-            "resident__person", "enrolled_by_user"
-        ).order_by("-enrolled_at")
+        references = BiometricReference.objects.filter(
+            resident_id=resident_id, resident__condominium=active_tenant(request)
+        ).select_related("resident__person", "enrolled_by_user").order_by("-enrolled_at")
         serializer = BiometricReferenceSerializer(references, many=True)
         return Response(serializer.data)
 
@@ -172,15 +206,21 @@ class FaceVerificationViewSet(viewsets.ReadOnlyModelViewSet):
     """API para la verificación facial de residentes y confirmación humana (CU17 / RF-17)."""
 
     serializer_class = FaceVerificationSerializer
-    permission_classes = [IsAuthenticated, CanManageFaceVerification]
+    permission_classes = [IsAuthenticated, CanManageFaceVerification, RequiresActiveTenant]
 
     def get_queryset(self):
+        tenant = active_tenant(self.request)
         queryset = FaceVerification.objects.select_related(
             "matched_resident__person",
             "biometric_reference",
             "guard_staff__person",
             "confirmed_by_user",
             "access_event",
+        ).filter(
+            Q(condominium=tenant)
+            # Registros anteriores al campo `condominium` que la migración no pudo
+            # atribuir: solo si el residente reconocido es de este condominio.
+            | Q(condominium__isnull=True, matched_resident__condominium=tenant)
         )
         result_param = self.request.query_params.get("result")
         human_confirmed = self.request.query_params.get("human_confirmed")
@@ -215,8 +255,15 @@ class FaceVerificationViewSet(viewsets.ReadOnlyModelViewSet):
         target_resident_id = serializer.validated_data.get("target_resident_id")
         threshold = serializer.validated_data.get("threshold", DEFAULT_THRESHOLD)
 
+        tenant = active_tenant(request)
+        if target_resident_id and tenant_resident_or_none(tenant, target_resident_id) is None:
+            raise NotFound("El residente indicado no pertenece al condominio activo.")
+
+        # Búsqueda 1:N acotada a los residentes del condominio activo.
         active_refs = list(
-            BiometricReference.objects.filter(is_active=True).select_related("resident__person")
+            BiometricReference.objects.filter(is_active=True, resident__condominium=tenant).select_related(
+                "resident__person"
+            )
         )
 
         match_data = match_face_against_references(
@@ -231,6 +278,7 @@ class FaceVerificationViewSet(viewsets.ReadOnlyModelViewSet):
 
         guard_staff = Staff.objects.filter(person__user=request.user).first()
         verification = FaceVerification.objects.create(
+            condominium=tenant,
             captured_image=captured_image,
             matched_resident=matched_resident,
             biometric_reference=biometric_ref,
@@ -281,8 +329,19 @@ class FaceVerificationViewSet(viewsets.ReadOnlyModelViewSet):
         event_type = serializer.validated_data.get("event_type", AccessEvent.Type.ENTRY)
         notes = serializer.validated_data.get("notes", "")
 
-        matched_resident = Resident.objects.filter(id=matched_resident_id).select_related("person").first() if matched_resident_id else None
-        biometric_ref = BiometricReference.objects.filter(id=biometric_reference_id).first() if biometric_reference_id else None
+        tenant = active_tenant(request)
+        matched_resident = tenant_resident_or_none(tenant, matched_resident_id)
+        if matched_resident_id and matched_resident is None:
+            raise ValidationError({"matched_resident_id": ["El residente no pertenece al condominio activo."]})
+        biometric_ref = None
+        if biometric_reference_id:
+            biometric_ref = BiometricReference.objects.filter(
+                id=biometric_reference_id, resident__condominium=tenant
+            ).first()
+            if biometric_ref is None:
+                raise ValidationError(
+                    {"biometric_reference_id": ["La referencia biométrica no pertenece al condominio activo."]}
+                )
 
         # Identificar guardia si el usuario autenticado está registrado como Staff
         guard_staff = Staff.objects.filter(person__user=request.user).first()
@@ -300,6 +359,7 @@ class FaceVerificationViewSet(viewsets.ReadOnlyModelViewSet):
                 )
 
             verification = FaceVerification.objects.create(
+                condominium=tenant,
                 captured_image=captured_image,
                 matched_resident=matched_resident,
                 biometric_reference=biometric_ref,
