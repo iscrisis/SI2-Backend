@@ -1,0 +1,21 @@
+# Nada local ni secreto entra en la imagen.
+.git
+.github
+.venv
+venv
+.env
+.env.*
+!.env.example
+**/__pycache__
+**/*.py[cod]
+media
+staticfiles
+ai_models
+downloads
+db.sqlite3
+*.log
+.idea
+.vscode
+docs
+deploy/tests
+test_manual.py
